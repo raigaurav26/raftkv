@@ -142,31 +142,84 @@ class SnapshotTest {
     }
 
     /**
-     * Until InstallSnapshot exists, a leader must not trim entries a follower still needs.
-     * One follower's replies stop reaching the leader (it still hears the leader, so it does not
-     * start elections). The leader snapshots but keeps the log from that follower's last
-     * acknowledged entry, since it cannot know the follower already has more.
+     * One follower's replies stop reaching the leader, so the leader thinks it is far behind
+     * (it still hears the leader, so it does not start elections). The leader keeps at most
+     * {@code snapshotThreshold} extra entries for it, so the log stays bounded.
      */
     @Test
-    void leaderKeepsTheEntriesALaggingFollowerStillNeeds() {
+    void leaderKeepsOnlyRecentEntriesForALaggingFollower() {
         cluster = TestCluster.durable(3, 6, dir, EVERY_10);
         RaftNode leader = cluster.awaitLeader(10 * MAX);
         NodeId slow = cluster.upIds().stream().filter(id -> !id.equals(leader.id())).findFirst().orElseThrow();
         cluster.awaitCommitEverywhere(1, 10);
-        long slowMatch = leader.matchIndexOf(slow).orElseThrow();
 
         cluster.network.dropIf(e -> e.from().equals(slow) && e.message() instanceof com.raftkv.rpc.AppendResponse);
         writeKeys(cluster.kv(leader.id()), 60);
-        assertTrue(leader.snapshotIndex() >= 50, "the leader still snapshots");
-        assertTrue(leader.log().baseIndex() <= slowMatch,
-                "but keeps what the follower is missing: base " + leader.log().baseIndex() + " match " + slowMatch);
+        assertTrue(leader.snapshotIndex() >= 50);
+        assertTrue(leader.log().lastIndex() - leader.log().baseIndex() <= 25,
+                "a lagging follower does not make the leader's log grow: base " + leader.log().baseIndex());
 
         cluster.network.heal();
         cluster.awaitCommitEverywhere(leader.commitIndex(), 30);
         cluster.run(1);
         cluster.assertStateMachinesAgree();
-        assertEquals(leader.log().lastIndex(), cluster.nodes.get(slow).log().lastIndex());
         assertEquals(leader.log().lastIndex(), leader.matchIndexOf(slow).orElseThrow(), "the leader learns the truth");
+    }
+
+    @Test
+    void isolatedFollowerCatchesUpAfterTheLeaderTrimmedPastIt() {
+        // The Day 8 scenario: the follower's term inflates while cut off, so on return it forces a
+        // new election, and whoever wins has already trimmed past what the follower has.
+        cluster = TestCluster.durable(3, 6, dir, EVERY_10);
+        RaftNode leader = cluster.awaitLeader(10 * MAX);
+        NodeId slow = cluster.upIds().stream().filter(id -> !id.equals(leader.id())).findFirst().orElseThrow();
+        cluster.awaitCommitEverywhere(1, 10);
+
+        cluster.network.isolate(slow);
+        writeKeys(cluster.kv(leader.id()), 60);
+        long slowLast = cluster.nodes.get(slow).log().lastIndex();
+        assertTrue(slowLast < 5);
+
+        cluster.network.heal();
+        RaftNode now = cluster.awaitLeader(30 * MAX);
+        cluster.awaitCommitEverywhere(now.commitIndex(), 40);
+        cluster.run(1);
+        cluster.assertStateMachinesAgree();
+        assertTrue(cluster.nodes.get(slow).snapshotIndex() >= 50, "it got the history as a snapshot");
+        cluster.assertElectionSafety();
+    }
+
+    @Test
+    void crashedFollowerRejoinsThroughInstallSnapshot() {
+        cluster = TestCluster.durable(3, 7, dir, EVERY_10);
+        RaftNode leader = cluster.awaitLeader(10 * MAX);
+        NodeId f = cluster.upIds().stream().filter(id -> !id.equals(leader.id())).findFirst().orElseThrow();
+        cluster.awaitCommitEverywhere(1, 10);
+        int[] installs = {0};
+        cluster.network.dropIf(e -> {
+            if (e.message() instanceof com.raftkv.rpc.InstallSnapshot) installs[0]++;
+            return false;
+        });
+
+        cluster.crash(f);
+        writeKeys(cluster.kv(leader.id()), 80);
+        assertEquals(0, installs[0], "nothing to send while the follower is down");
+        RaftNode back = cluster.restart(f);
+        assertTrue(back.lastApplied() < 5);
+
+        cluster.awaitCommitEverywhere(leader.commitIndex(), 30);
+        cluster.run(1);
+        assertTrue(installs[0] >= 1, "the missing entries were trimmed, so a snapshot was sent");
+        assertTrue(installs[0] <= 3, "and not repeated on every heartbeat: " + installs[0]);
+        assertTrue(back.snapshotIndex() >= 60);
+        assertEquals(Optional.of("v7"), cluster.kvs.get(f).get("k7"));
+        cluster.assertStateMachinesAgree();
+
+        // The installed snapshot is on disk: a second crash restarts from it.
+        cluster.crash(f);
+        RaftNode again = cluster.restart(f);
+        assertEquals(back.snapshotIndex(), again.lastApplied());
+        assertEquals(Optional.of("v7"), cluster.kvs.get(f).get("k7"));
     }
 
     // ------------------------------------------------------------ node alone, hand-built

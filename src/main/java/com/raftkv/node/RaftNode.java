@@ -10,8 +10,10 @@ import com.raftkv.kv.StateMachine;
 import com.raftkv.log.RaftLog;
 import com.raftkv.rpc.AppendEntries;
 import com.raftkv.rpc.AppendResponse;
+import com.raftkv.rpc.InstallSnapshot;
 import com.raftkv.rpc.RaftMessage;
 import com.raftkv.rpc.RequestVote;
+import com.raftkv.rpc.SnapshotResponse;
 import com.raftkv.rpc.VoteResponse;
 import com.raftkv.transport.Transport;
 
@@ -34,8 +36,9 @@ import java.util.concurrent.CompletableFuture;
  * serialises all calls on one thread; the test cluster calls it directly.
  *
  * <p>Covers leader election (Raft paper, section 5.2), log replication with the commit rule
- * (sections 5.3 and 5.4), applying committed entries to a {@link StateMachine}, and
- * linearizable reads with the read-index technique (Ongaro's thesis, section 6.4).
+ * (sections 5.3 and 5.4), applying committed entries to a {@link StateMachine}, snapshots with
+ * log compaction and InstallSnapshot (section 7), and linearizable reads with the read-index
+ * technique (Ongaro's thesis, section 6.4).
  */
 public final class RaftNode {
 
@@ -47,6 +50,9 @@ public final class RaftNode {
     private final StateMachine stateMachine;
     private final SnapshotStore snapshotStore;
     private long snapshotIndex;
+    private Snapshot latestSnapshot;   // what we would send to a follower that needs one
+    private long ticks;
+    private final Map<NodeId, Long> snapshotSentAt = new HashMap<>();
     private final RaftConfig config;
     private final Random random;
     private final NodeListener listener;
@@ -118,14 +124,15 @@ public final class RaftNode {
             log.compactTo(snap.lastIncludedIndex(), snap.lastIncludedTerm());
             commitIndex = snap.lastIncludedIndex();
             snapshotIndex = snap.lastIncludedIndex();
+            latestSnapshot = snap;
         });
     }
 
     /**
      * Saves a snapshot of everything applied so far and trims the log. The snapshot is durable
      * before any entry is deleted. A leader keeps the entries a follower has not acknowledged
-     * yet, because it cannot send a snapshot to a follower that is behind (that comes with
-     * InstallSnapshot on Day 9).
+     * yet, but at most {@code snapshotThreshold} of them: a follower further behind than that is
+     * sent the snapshot instead, so one dead follower cannot make the log grow without bound.
      *
      * @return false if nothing new was applied since the last snapshot
      */
@@ -133,12 +140,16 @@ public final class RaftNode {
         long applied = stateMachine.lastApplied();
         if (applied <= snapshotIndex) return false;
         long term = log.termAt(applied).orElseThrow();
-        snapshotStore.save(new Snapshot(applied, term, stateMachine.snapshot()));
+        Snapshot snap = new Snapshot(applied, term, stateMachine.snapshot());
+        snapshotStore.save(snap);
+        latestSnapshot = snap;
         snapshotIndex = applied;
 
         long keepFrom = applied;
         if (role == Role.LEADER) {
-            for (long match : matchIndex.values()) keepFrom = Math.min(keepFrom, match);
+            long slowest = applied;
+            for (long match : matchIndex.values()) slowest = Math.min(slowest, match);
+            keepFrom = Math.max(slowest, applied - config.snapshotThreshold());
         }
         if (keepFrom > log.baseIndex()) {
             log.compactTo(keepFrom, log.termAt(keepFrom).orElseThrow());
@@ -155,6 +166,7 @@ public final class RaftNode {
 
     /** Advances this node's clock by one tick. */
     public void tick() {
+        ticks++;
         if (role == Role.LEADER) {
             if (++heartbeatElapsed >= config.heartbeatInterval()) {
                 heartbeatElapsed = 0;
@@ -197,6 +209,7 @@ public final class RaftNode {
         nextIndex.clear();
         matchIndex.clear();
         ackedSeq.clear();
+        snapshotSentAt.clear();
         for (NodeId peer : peers) {
             nextIndex.put(peer, log.lastIndex() + 1);
             matchIndex.put(peer, 0L);
@@ -218,6 +231,7 @@ public final class RaftNode {
         nextIndex.clear();
         matchIndex.clear();
         ackedSeq.clear();
+        snapshotSentAt.clear();
         failPendingReads();
         resetElectionTimer();
         if (changed) listener.roleChanged(id, role, term());
@@ -276,19 +290,46 @@ public final class RaftNode {
 
     private void sendAppend(NodeId peer) {
         long next = nextIndex.get(peer);
-        List<LogEntry> entries;
         if (next <= log.baseIndex()) {
-            // The follower needs entries that are only in our snapshot. Until InstallSnapshot
-            // exists, send a bare heartbeat at the base so it still hears from its leader.
-            next = log.baseIndex() + 1;
-            entries = List.of();
-        } else {
-            entries = log.entriesFrom(next, config.maxEntriesPerAppend());
+            sendSnapshotOrHeartbeat(peer);
+            return;
         }
         long prevIndex = next - 1;
         long prevTerm = log.termAt(prevIndex).orElseThrow();
+        List<LogEntry> entries = log.entriesFrom(next, config.maxEntriesPerAppend());
         transport.send(id, peer,
                 new AppendEntries(term(), id, prevIndex, prevTerm, entries, commitIndex, ++sendSeq));
+    }
+
+    /**
+     * The follower needs entries that only exist in our snapshot, so send the snapshot. It can
+     * be large, so it is not repeated on every heartbeat: after one is sent, the follower gets
+     * plain heartbeats (which keep it from starting an election) until a reply arrives or an
+     * election timeout passes with no answer.
+     */
+    private void sendSnapshotOrHeartbeat(NodeId peer) {
+        Long sentAt = snapshotSentAt.get(peer);
+        boolean due = sentAt == null || ticks - sentAt >= config.electionTimeoutMin();
+        if (due && latestSnapshot != null) {
+            snapshotSentAt.put(peer, ticks);
+            transport.send(id, peer, new InstallSnapshot(term(), id, latestSnapshot, ++sendSeq));
+        } else {
+            transport.send(id, peer, new AppendEntries(term(), id, log.baseIndex(), log.baseTerm(),
+                    List.of(), commitIndex, ++sendSeq));
+        }
+    }
+
+    private void handleSnapshotResponse(NodeId from, SnapshotResponse sr) {
+        if (role != Role.LEADER || sr.term() != term()) return; // stale reply
+        ackedSeq.merge(from, sr.seq(), Math::max);
+        checkPendingReads();
+        if (!sr.accepted()) return;
+        snapshotSentAt.remove(from);
+        long match = Math.max(matchIndex.get(from), sr.matchIndex());
+        matchIndex.put(from, match);
+        nextIndex.put(from, Math.max(nextIndex.get(from), match + 1));
+        advanceCommitIndex();
+        if (nextIndex.get(from) <= log.lastIndex()) sendAppend(from);
     }
 
     private void handleAppendResponse(NodeId from, AppendResponse ar) {
@@ -415,7 +456,11 @@ public final class RaftNode {
     public void onMessage(NodeId from, RaftMessage message) {
         if (message.term() > term()) {
             // Any newer term makes us a follower. An AppendEntries also tells us who leads it.
-            NodeId leader = message instanceof AppendEntries ae ? ae.leaderId() : null;
+            NodeId leader = switch (message) {
+                case AppendEntries ae -> ae.leaderId();
+                case InstallSnapshot is -> is.leaderId();
+                default -> null;
+            };
             becomeFollower(message.term(), leader);
         }
         switch (message) {
@@ -423,6 +468,8 @@ public final class RaftNode {
             case VoteResponse vr -> handleVoteResponse(from, vr);
             case AppendEntries ae -> handleAppendEntries(from, ae);
             case AppendResponse ar -> handleAppendResponse(from, ar);
+            case InstallSnapshot is -> handleInstallSnapshot(from, is);
+            case SnapshotResponse sr -> handleSnapshotResponse(from, sr);
         }
     }
 
@@ -465,6 +512,49 @@ public final class RaftNode {
             transport.send(id, from,
                     AppendResponse.conflict(term(), conflictHint(ae.prevLogIndex())).withSeq(ae.seq()));
         }
+    }
+
+    private void handleInstallSnapshot(NodeId from, InstallSnapshot is) {
+        if (is.term() < term()) {
+            transport.send(id, from, new SnapshotResponse(term(), 0, is.seq()));
+            return;
+        }
+        if (role == Role.CANDIDATE) becomeFollower(is.term(), is.leaderId());
+        if (role == Role.LEADER) {
+            throw new IllegalStateException(id + " saw another leader " + is.leaderId() + " in term " + term());
+        }
+        leaderId = is.leaderId();
+        resetElectionTimer();
+
+        Snapshot snap = is.snapshot();
+        // Everything up to our commit index is committed, so it already matches the leader's log.
+        // An older or repeated snapshot therefore changes nothing; it is just acknowledged.
+        if (snap.lastIncludedIndex() > commitIndex) installSnapshot(snap);
+        transport.send(id, from, new SnapshotResponse(term(), snap.lastIncludedIndex(), is.seq()));
+    }
+
+    /**
+     * Replaces our state with the leader's snapshot. It is saved before the log is touched, so
+     * a crash in between leaves a snapshot plus a longer log, which startup trims. Log entries
+     * after the snapshot are kept if our log agrees with it at that point, otherwise the whole
+     * log is dropped (section 7, rules 6 and 7).
+     */
+    private void installSnapshot(Snapshot snap) {
+        snapshotStore.save(snap);
+        log.compactTo(snap.lastIncludedIndex(), snap.lastIncludedTerm());
+        stateMachine.restore(snap.data(), snap.lastIncludedIndex());
+        latestSnapshot = snap;
+        snapshotIndex = snap.lastIncludedIndex();
+        commitIndex = snap.lastIncludedIndex();
+        // Writes this node proposed while it was leader and that the snapshot now covers: we
+        // never applied them one by one, so we cannot say what became of them.
+        var covered = pendingWrites.headMap(snap.lastIncludedIndex(), true);
+        for (PendingWrite w : covered.values()) {
+            w.future().completeExceptionally(new LeadershipLostException(
+                    "outcome unknown: the entry is covered by a snapshot from the new leader"));
+        }
+        covered.clear();
+        listener.committed(id, commitIndex);
     }
 
     /**

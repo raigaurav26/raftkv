@@ -186,12 +186,28 @@ class RestartTest {
      */
     @Test
     void safetyUnderRandomCrashesPartitionsAndLoss() {
-        for (long seed = 0; seed < 25; seed++) {
-            Path seedDir = dir.resolve("seed" + seed);
-            TestCluster c = TestCluster.durable(5, seed, seedDir, false);
+        randomRuns(RaftConfig.DEFAULT, 25);
+    }
+
+    /** The same, with every node snapshotting every 8 entries: lagging nodes must be caught up by InstallSnapshot. */
+    @Test
+    void safetyUnderRandomFaultsWithSnapshotsEnabled() {
+        randomRuns(RaftConfig.DEFAULT.withSnapshotThreshold(8), 25);
+    }
+
+    private void randomRuns(RaftConfig config, int seeds) {
+        long installs = 0;
+        for (long seed = 0; seed < seeds; seed++) {
+            Path seedDir = dir.resolve("seed" + seed + "-" + config.snapshotThreshold());
+            TestCluster c = TestCluster.durable(5, seed, seedDir, false, config);
             try {
                 Random rnd = new Random(seed * 17 + 3);
-                c.network.dropIf(e -> rnd.nextInt(10) == 0);
+                long[] sent = {0};
+                java.util.function.Predicate<com.raftkv.rpc.Envelope> lossy = e -> {
+                    if (e.message() instanceof com.raftkv.rpc.InstallSnapshot) sent[0]++;
+                    return rnd.nextInt(10) == 0;
+                };
+                c.network.dropIf(lossy);
                 List<NodeId> ids = new ArrayList<>(c.ids());
                 int proposed = 0;
                 for (int step = 0; step < 1500; step++) {
@@ -205,7 +221,7 @@ class RestartTest {
                         int cut = rnd.nextInt(ids.size());
                         if (cut == 0) c.network.heal();
                         else c.network.partition(Set.copyOf(ids.subList(0, cut)), Set.copyOf(ids.subList(cut, ids.size())));
-                        c.network.dropIf(e -> rnd.nextInt(10) == 0);
+                        c.network.dropIf(lossy);
                     }
                     for (RaftNode n : c.leaders()) {
                         if (rnd.nextInt(3) == 0) n.propose(Command.put("k" + (proposed % 11), "v" + proposed++));
@@ -224,9 +240,13 @@ class RestartTest {
                 c.assertCommittedEverywhere();
                 c.assertStateMachinesAgree();
                 assertTrue(c.committed().size() > 10, "seed " + seed + " made progress");
+                installs += sent[0];
             } finally {
                 c.closeFiles();
             }
+        }
+        if (config.snapshotThreshold() > 0) {
+            assertTrue(installs > 0, "the runs should have needed InstallSnapshot at least once");
         }
     }
 }

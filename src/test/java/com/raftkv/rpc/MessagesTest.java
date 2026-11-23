@@ -88,4 +88,25 @@ class MessagesTest {
         assertThrows(IllegalArgumentException.class,
                 () -> new Envelope(N1, N1, VoteResponse.grant(1)));
     }
+
+    @Test
+    void installSnapshotValidatesTermsAndCopiesData() {
+        byte[] data = {1, 2, 3};
+        com.raftkv.core.Snapshot snap = new com.raftkv.core.Snapshot(10, 2, data);
+        InstallSnapshot msg = new InstallSnapshot(3, N1, snap, 5);
+        data[0] = 9;
+        assertEquals(1, msg.snapshot().data()[0]);
+        assertThrows(IllegalArgumentException.class, () -> new InstallSnapshot(1, N1, snap, 0),
+                "a snapshot from a term newer than the leader's own");
+        assertThrows(IllegalArgumentException.class, () -> new InstallSnapshot(0, N1, snap, 0));
+        assertThrows(IllegalArgumentException.class, () -> new com.raftkv.core.Snapshot(0, 1, data));
+        assertEquals(3, msg.term());
+    }
+
+    @Test
+    void snapshotResponseSaysWhetherItWasAccepted() {
+        assertTrue(new SnapshotResponse(4, 10, 2).accepted());
+        assertFalse(new SnapshotResponse(4, 0, 2).accepted());
+        assertThrows(IllegalArgumentException.class, () -> new SnapshotResponse(-1, 0, 0));
+    }
 }

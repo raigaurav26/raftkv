@@ -76,6 +76,10 @@ final class TestCluster {
         return new TestCluster(size, seed, config, dataDir, true);
     }
 
+    static TestCluster durable(int size, long seed, Path dataDir, boolean fsync, RaftConfig config) {
+        return new TestCluster(size, seed, config, dataDir, fsync);
+    }
+
     private TestCluster(int size, long seed, RaftConfig config, Path dataDir, boolean fsync) {
         this.config = config;
         this.seeds = new Random(seed);

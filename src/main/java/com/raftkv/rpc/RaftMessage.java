@@ -9,7 +9,7 @@ package com.raftkv.rpc;
  * so the same code runs over the in-memory network in tests and over HTTP between processes.
  */
 public sealed interface RaftMessage
-        permits RequestVote, VoteResponse, AppendEntries, AppendResponse {
+        permits RequestVote, VoteResponse, AppendEntries, AppendResponse, InstallSnapshot, SnapshotResponse {
 
     long term();
 }
