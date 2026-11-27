@@ -42,6 +42,12 @@ Java 21, Maven, JUnit 5. No frameworks in the core, so the consensus code stays 
   confirmed with a majority, after the read arrived, that it still leads (read-index from
   Ongaro's thesis, section 6.4). A leader cut off from the cluster can never serve a stale
   value. Heartbeats carry a sequence number so a late reply to an old message cannot count.
+- **One thread owns the Raft node.** In the server, the clock tick, incoming messages and client
+  requests all run on a single event-loop thread, so the consensus code has no locks, exactly as in
+  the tests. HTTP threads only decode, queue and wait. Sending is asynchronous and best effort
+  (a slow or dead peer costs dropped messages, not blocked threads), and if the node hits an error
+  it cannot reason about, such as a disk failure, the server stops itself and recovers from its
+  files on restart.
 - **Term and vote are saved before any reply leaves the node**, so a restart can never lead to
   two votes in one term. The state file is replaced atomically (temp file, fsync, rename,
   fsync the directory).
@@ -65,6 +71,35 @@ Java 21, Maven, JUnit 5. No frameworks in the core, so the consensus code stays 
   is trimmed on startup. A complete record with a bad checksum is real corruption, and the node
   refuses to start instead of guessing. Each AppendEntries batch costs one fsync.
 
+## Run a three-node cluster
+
+```bash
+mvn -q package -DskipTests
+P=n1=http://127.0.0.1:8081,n2=http://127.0.0.1:8082,n3=http://127.0.0.1:8083
+for n in n1 n2 n3; do
+  java -cp target/classes com.raftkv.server.Main --id $n --data ./data/$n --bind 127.0.0.1 --peers $P &
+done
+
+curl -L -X PUT -d 'hello raft' localhost:8082/kv/greeting   # any node; -L follows the redirect to the leader
+curl -L localhost:8083/kv/greeting                            # hello raft
+curl -L -X DELETE localhost:8081/kv/greeting
+curl localhost:8081/status                                    # role, term, leader, commit and snapshot index
+```
+
+| Request | Result |
+|---|---|
+| `GET /kv/{key}` | `200` and the value, or `404`. Linearizable: never stale. |
+| `PUT /kv/{key}` | The body is the value. `204` once committed on a majority. |
+| `DELETE /kv/{key}` | `204`, or `404` if the key did not exist. |
+| any of these on a follower | `307` with the leader's address in `Location`. |
+| no leader known, or leadership changed mid-request | `503` with `Retry-After`. The write was not applied. |
+| no majority reachable in time | `504`. The write **may or may not** apply; retrying is safe because `PUT` and `DELETE` are idempotent. |
+
+Keys are 1 to 256 characters, values up to 1 MiB of UTF-8 (`400` / `413` otherwise). Node-to-node
+messages go to `/raft/rpc` as a compact binary format that is validated strictly, since the
+endpoint is reachable by anyone on the network. There is no authentication or TLS, so run the
+cluster on a trusted network.
+
 ## Build
 
 ```bash
@@ -81,7 +116,8 @@ src/main/java/com/raftkv
 ├── kv         KvStateMachine (the map), KvService (put / get / delete as futures)
 ├── log        RaftLog, the shared AppendEntries log rules, in-memory log
 ├── rpc        RequestVote, AppendEntries (+ replies, fast back-off hint), InstallSnapshot
-└── transport  Transport interface and a deterministic in-memory network with partitions and drops
+├── transport  Transport interface, in-memory network (partitions, drops), WireCodec for the wire format
+└── server     RaftServer (event loop + files + HTTP), HttpTransport, KvHttpHandler (client API), Main
 ```
 
 ## Roadmap
@@ -97,7 +133,7 @@ See [docs/PLAN.md](docs/PLAN.md) for the day-by-day plan.
 - [x] Day 7: crash recovery
 - [x] Day 8: snapshots and log compaction
 - [x] Day 9: InstallSnapshot
-- [ ] Day 10: HTTP API and node-to-node transport
+- [x] Day 10: HTTP API and node-to-node transport
 - [ ] Day 11: fault-injection harness
 - [ ] Day 12: runnable cluster (scripts, Docker Compose)
 - [ ] Day 13: architecture diagram and benchmark
