@@ -165,7 +165,7 @@ final class TestCluster {
         NodeListener recorder = new NodeListener() {
             @Override
             public void roleChanged(NodeId node, Role role, long term) {
-                if (role == Role.LEADER) leadersByTerm.computeIfAbsent(term, t -> new HashSet<>()).add(node);
+                if (role == Role.LEADER) noteLeader(node, term);
             }
 
             @Override
@@ -256,7 +256,7 @@ final class TestCluster {
      * Called whenever a node advances its commit index. Checks that the entries it now calls
      * committed agree with what any node called committed before (state machine safety).
      */
-    private void recordCommitted(RaftNode node, long commitIndex) {
+    void recordCommitted(RaftNode node, long commitIndex) {
         if (node == null) return; // still constructing
         for (long i = node.log().baseIndex() + 1; i <= commitIndex; i++) {
             LogEntry mine = node.log().entry(i).orElseThrow(
@@ -297,6 +297,23 @@ final class TestCluster {
         }
     }
 
+    /**
+     * Leader completeness, the form that holds while the cluster is still in turmoil: a leader of
+     * term T has every entry committed with a term below T. (Followers may lag, so
+     * {@link #assertCommittedEverywhere()} only applies once the cluster has settled.)
+     */
+    void assertLeadersComplete() {
+        for (RaftNode n : leaders()) {
+            committed.forEach((i, e) -> {
+                if (e.term() >= n.term() || i <= n.log().baseIndex()) return;
+                if (!n.log().entry(i).equals(Optional.of(e))) {
+                    throw new AssertionError("leader " + n.id() + " of term " + n.term()
+                            + " lacks committed entry " + e + "; has " + n.log().entry(i));
+                }
+            });
+        }
+    }
+
     /** Log matching: if two logs agree on the term at an index, they agree on everything before it. */
     void assertLogMatching() {
         List<RaftNode> all = List.copyOf(nodes.values());
@@ -317,6 +334,10 @@ final class TestCluster {
                 }
             }
         }
+    }
+
+    void noteLeader(NodeId node, long term) {
+        leadersByTerm.computeIfAbsent(term, t -> new HashSet<>()).add(node);
     }
 
     /** Election safety: no term ever had two leaders. */

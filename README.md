@@ -120,6 +120,25 @@ src/main/java/com/raftkv
 └── server     RaftServer (event loop + files + HTTP), HttpTransport, KvHttpHandler (client API), Main
 ```
 
+## Fault-injection harness
+
+`ChaosRunner` (under `src/test`) drives a whole cluster on a deterministic clock and network while a seeded
+random schedule drops, duplicates and reorders messages, partitions the cluster, crashes nodes (sometimes with
+a torn last write), restarts them from disk and stalls their clocks. Clients write and read throughout.
+Raft's safety properties are checked after every step: one leader per term, log matching, leader
+completeness, state machine safety, monotonic terms and indexes, and every acknowledged write present after
+recovery. Profiles live in `ChaosProfile` (calm, lossy network, partitions, crashes, snapshots, nasty 3-node).
+
+```
+mvn test -Dtest=ChaosTest                                   # 8 seeds per profile
+mvn test -Dtest=ChaosTest -Dchaos.seeds=200                 # soak
+mvn test -Dtest=ChaosTest -Dchaos.profile=partitions -Dchaos.seed=1000   # replay one failure
+```
+
+A failure prints the profile, seed, the last fault events and the replay command. The suite catches
+deliberately injected bugs (a vote without the up-to-date check, a follower committing past what the leader
+sent).
+
 ## Roadmap
 
 See [docs/PLAN.md](docs/PLAN.md) for the day-by-day plan.
@@ -134,7 +153,7 @@ See [docs/PLAN.md](docs/PLAN.md) for the day-by-day plan.
 - [x] Day 8: snapshots and log compaction
 - [x] Day 9: InstallSnapshot
 - [x] Day 10: HTTP API and node-to-node transport
-- [ ] Day 11: fault-injection harness
+- [x] Day 11: fault-injection harness
 - [ ] Day 12: runnable cluster (scripts, Docker Compose)
 - [ ] Day 13: architecture diagram and benchmark
 - [ ] Day 14: polish

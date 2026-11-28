@@ -33,6 +33,7 @@ public final class InMemoryNetwork implements Transport {
 
     private long delivered;
     private long dropped;
+    private long duplicated;
 
     private record Link(NodeId a, NodeId b) {
         static Link of(NodeId x, NodeId y) {
@@ -65,8 +66,18 @@ public final class InMemoryNetwork implements Transport {
      * @return false if nothing was queued
      */
     public boolean deliverNext() {
-        Envelope e = inFlight.pollFirst();
-        if (e == null) return false;
+        if (inFlight.isEmpty()) return false;
+        return deliverAt(0);
+    }
+
+    /**
+     * Delivers the queued message at {@code index} (0 is the oldest), ahead of the ones before
+     * it. Picking positions at random is how a test reorders and delays messages. Like
+     * {@link #deliverNext()}, the message is lost instead if its link is cut, its receiver is gone
+     * or the drop rule matches. Always returns true.
+     */
+    public boolean deliverAt(int index) {
+        Envelope e = removeAt(index);
         MessageHandler handler = handlers.get(e.to());
         if (handler == null || isCut(e.from(), e.to()) || dropRule.test(e)) {
             dropped++;
@@ -96,6 +107,36 @@ public final class InMemoryNetwork implements Transport {
 
     public int deliverAll() {
         return deliverAll(100_000);
+    }
+
+    private Envelope removeAt(int index) {
+        if (index < 0 || index >= inFlight.size()) {
+            throw new IndexOutOfBoundsException("index " + index + ", " + inFlight.size() + " messages queued");
+        }
+        if (index == 0) return inFlight.pollFirst();
+        var it = inFlight.iterator();
+        for (int i = 0; i < index; i++) it.next();
+        Envelope e = it.next();
+        it.remove();
+        return e;
+    }
+
+    /** Loses the queued message at {@code index}. */
+    public Envelope dropAt(int index) {
+        Envelope e = removeAt(index);
+        dropped++;
+        return e;
+    }
+
+    /** Queues a second copy of the message at {@code index}, as a network that repeats packets would. */
+    public void duplicateAt(int index) {
+        Envelope e = inFlight().get(index);
+        inFlight.addLast(e);
+        duplicated++;
+    }
+
+    public long duplicatedCount() {
+        return duplicated;
     }
 
     /** Discards every queued message, as if they were all lost. */
