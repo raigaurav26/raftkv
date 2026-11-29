@@ -1,0 +1,28 @@
+# Three raftkv nodes on one Docker network. Client API on localhost:8081-8083.
+# A follower redirects clients to the leader by node name, so add `127.0.0.1 n1 n2 n3` to /etc/hosts
+# and use `curl -L http://n1:8081/...` (or talk to the leader directly).
+x-node: &node
+  build: .
+  restart: unless-stopped
+
+services:
+  n1:
+    <<: *node
+    command: ["--id", "n1", "--data", "/data", "--peers", "n1=http://n1:8081,n2=http://n2:8082,n3=http://n3:8083"]
+    ports: ["8081:8081"]
+    volumes: ["n1-data:/data"]
+  n2:
+    <<: *node
+    command: ["--id", "n2", "--data", "/data", "--peers", "n1=http://n1:8081,n2=http://n2:8082,n3=http://n3:8083"]
+    ports: ["8082:8082"]
+    volumes: ["n2-data:/data"]
+  n3:
+    <<: *node
+    command: ["--id", "n3", "--data", "/data", "--peers", "n1=http://n1:8081,n2=http://n2:8082,n3=http://n3:8083"]
+    ports: ["8083:8083"]
+    volumes: ["n3-data:/data"]
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:

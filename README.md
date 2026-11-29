@@ -120,6 +120,25 @@ src/main/java/com/raftkv
 └── server     RaftServer (event loop + files + HTTP), HttpTransport, KvHttpHandler (client API), Main
 ```
 
+## Running a cluster
+
+Local, three processes (builds the jar if needed, Ctrl-C stops all):
+
+```
+scripts/run-cluster.sh
+curl -L -X PUT -d hello http://127.0.0.1:8081/kv/greeting
+curl -L http://127.0.0.1:8082/kv/greeting
+```
+
+Docker Compose, three containers with a volume each (add `127.0.0.1 n1 n2 n3` to `/etc/hosts` so the
+leader redirect resolves from the host):
+
+```
+docker compose up --build
+curl -L -X PUT -d hello http://n1:8081/kv/greeting
+docker compose kill n1     # the others elect a new leader; data survives restart
+```
+
 ## Fault-injection harness
 
 `ChaosRunner` (under `src/test`) drives a whole cluster on a deterministic clock and network while a seeded
@@ -154,6 +173,6 @@ See [docs/PLAN.md](docs/PLAN.md) for the day-by-day plan.
 - [x] Day 9: InstallSnapshot
 - [x] Day 10: HTTP API and node-to-node transport
 - [x] Day 11: fault-injection harness
-- [ ] Day 12: runnable cluster (scripts, Docker Compose)
+- [x] Day 12: runnable cluster (scripts, Docker Compose)
 - [ ] Day 13: architecture diagram and benchmark
 - [ ] Day 14: polish

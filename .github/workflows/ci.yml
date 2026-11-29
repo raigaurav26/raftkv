@@ -19,3 +19,9 @@ jobs:
 
       - name: Build and test
         run: mvn -B verify
+
+      - name: Check Compose file
+        run: docker compose config -q
+
+      - name: Build Docker image
+        run: docker build -t raftkv .
