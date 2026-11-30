@@ -139,6 +139,15 @@ class HttpClusterTest {
         return found[0];
     }
 
+    /** A leader that stayed the same for a while, so a slow machine's late election does not unseat it mid-test. */
+    private int awaitStableLeader() throws InterruptedException {
+        while (true) {
+            int leader = awaitLeader();
+            Thread.sleep(600);
+            if (awaitLeader() == leader) return leader;
+        }
+    }
+
     /**
      * Like a real client: tries a node, follows 307 to the leader, retries on 503, until it gets
      * an answer that is neither. A 504 is returned as is (the outcome is unknown).
@@ -354,7 +363,7 @@ class HttpClusterTest {
     void aLeaderWithoutAMajorityNeverAnswersAndNeverClaimsSuccess() throws Exception {
         requestTimeout = Duration.ofSeconds(1);
         startCluster(3);
-        int leader = awaitLeader();
+        int leader = awaitStableLeader();
         put("before", "ok");
         List<Integer> others = up().stream().filter(i -> i != leader).toList();
         stop(others.get(0));
