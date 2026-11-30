@@ -52,6 +52,13 @@ import java.util.function.Supplier;
  */
 public final class RaftServer implements AutoCloseable {
 
+    static {
+        // The JDK server writes headers and body separately; with Nagle on, a keep-alive client sees
+        // a 40 ms delayed-ACK stall on every response that has a body (reads took 44 ms for 1 ms of work).
+        System.setProperty("sun.net.httpserver.nodelay", "true");
+    }
+
+
     static final int MAX_RPC_BYTES = 64 * 1024 * 1024;
 
     private final NodeId id;
@@ -87,11 +94,11 @@ public final class RaftServer implements AutoCloseable {
             t.setDaemon(true);
             return t;
         });
-        this.httpThreads = Executors.newFixedThreadPool(8, r -> {
-            Thread t = new Thread(r, "raft-http-" + id);
-            t.setDaemon(true);
-            return t;
-        });
+        // One virtual thread per request. Client handlers block until their entry commits, and the
+        // replies that let it commit arrive as /raft/rpc requests on the same server, so a small
+        // fixed pool starves itself under load (16 concurrent writers stalled it for 5 s each).
+        this.httpThreads = Executors.newThreadPerTaskExecutor(
+                Thread.ofVirtual().name("raft-http-" + id + "-", 0).factory());
     }
 
     /** Opens the listening port ({@code port} 0 picks a free one). Nothing runs until {@link #start}. */

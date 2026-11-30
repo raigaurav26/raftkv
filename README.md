@@ -11,7 +11,7 @@ The goal is a readable implementation of the core of Raft with tests that try ha
 an in-process harness that partitions the network, drops and delays messages, and crashes nodes,
 then checks Raft's safety properties.
 
-## Features (planned)
+## Features
 
 - Leader election with randomized timeouts
 - Log replication with fast conflict back-off
@@ -70,6 +70,51 @@ Java 21, Maven, JUnit 5. No frameworks in the core, so the consensus code stays 
   half-written last record can only come from a crash mid-write, was never acknowledged, and
   is trimmed on startup. A complete record with a bad checksum is real corruption, and the node
   refuses to start instead of guessing. Each AppendEntries batch costs one fsync.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C[Client] -->|"PUT / GET / DELETE /kv/key"| H
+    subgraph Node["raftkv node (one per process)"]
+        H[KvHttpHandler] -->|submit / readBarrier| L
+        L{{"Event loop<br/>(single thread)"}} --> R[RaftNode<br/>election, replication,<br/>commit, snapshots]
+        R -->|apply committed| SM[KvStateMachine]
+        R --> LOG[(FileRaftLog<br/>len + CRC32, fsync)]
+        R --> ST[(State and snapshot files<br/>term, vote, snapshot)]
+        R <-->|RaftMessage| T[HttpTransport<br/>WireCodec binary]
+    end
+    T <-->|"POST /raft/rpc"| P2[Peer nodes]
+```
+
+`RaftNode` has no threads and no clock: it only reacts to `tick()` and `onMessage()`. That is what lets the
+same code run under the deterministic test cluster, the chaos harness and the real HTTP server.
+
+## Benchmark
+
+`com.raftkv.bench.Bench` is a closed-loop load generator (N clients, one request in flight each, redirects
+followed). Numbers below: three nodes as three JVMs on one 4-core Linux sandbox, fsync on for every
+batch, 100-byte values, 1000 keys, load generator on the same machine, 8 s per run. Treat them as relative
+numbers, not as a statement about real hardware or a real network.
+
+| Workload | Clients | Throughput | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| writes | 1 | 636 ops/s | 1.4 ms | 2.3 ms | 3.7 ms |
+| writes | 16 | 1,182 ops/s | 12.1 ms | 25.2 ms | 34.6 ms |
+| writes | 64 | 2,757 ops/s | 18.9 ms | 33.9 ms | 44.2 ms |
+| linearizable reads | 16 | 1,966 ops/s | 7.0 ms | 15.8 ms | 22.8 ms |
+| mixed 70% reads / 30% writes | 16 | 1,341 ops/s | 10.9 ms | 20.6 ms | 26.5 ms |
+
+```
+scripts/run-cluster.sh &
+java -cp target/classes com.raftkv.bench.Bench --mode write --clients 16 --seconds 8
+```
+
+Two problems the benchmark found and this commit fixes: a fixed pool of 8 HTTP threads starved under 16
+concurrent writers (each handler blocks until commit, and the peer replies it waits for need the same
+pool), so requests timed out after 5 s; and reads took about 44 ms because the JDK server's writes met TCP
+Nagle plus delayed ACK. Requests now run on virtual threads and the server sets TCP_NODELAY: reads went
+from 347 to 1,966 ops/s.
 
 ## Run a three-node cluster
 
@@ -174,5 +219,5 @@ See [docs/PLAN.md](docs/PLAN.md) for the day-by-day plan.
 - [x] Day 10: HTTP API and node-to-node transport
 - [x] Day 11: fault-injection harness
 - [x] Day 12: runnable cluster (scripts, Docker Compose)
-- [ ] Day 13: architecture diagram and benchmark
+- [x] Day 13: architecture diagram and benchmark
 - [ ] Day 14: polish
