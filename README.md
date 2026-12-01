@@ -18,7 +18,7 @@ then checks Raft's safety properties.
 - Durable log and term/vote on disk, with CRC checks and crash recovery
 - Snapshots, log compaction and InstallSnapshot
 - HTTP API: `PUT`, `GET`, `DELETE /kv/{key}`, followers redirect to the leader
-- Fault-injection test harness (partitions, drops, delays, crashes)
+- Fault-injection test harness (partitions, drops, duplicates, reordering, crashes, torn writes) with replayable seeds
 - Benchmark and a Docker Compose three-node cluster
 
 ## Tech
@@ -116,7 +116,9 @@ pool), so requests timed out after 5 s; and reads took about 44 ms because the J
 Nagle plus delayed ACK. Requests now run on virtual threads and the server sets TCP_NODELAY: reads went
 from 347 to 1,966 ops/s.
 
-## Run a three-node cluster
+## Run a cluster
+
+### Three processes by hand
 
 ```bash
 mvn -q package -DskipTests
@@ -130,6 +132,29 @@ curl -L localhost:8083/kv/greeting                            # hello raft
 curl -L -X DELETE localhost:8081/kv/greeting
 curl localhost:8081/status                                    # role, term, leader, commit and snapshot index
 ```
+
+### With the script
+
+Three processes (builds the jar if needed, Ctrl-C stops all):
+
+```
+scripts/run-cluster.sh
+curl -L -X PUT -d hello http://127.0.0.1:8081/kv/greeting
+curl -L http://127.0.0.1:8082/kv/greeting
+```
+
+### With Docker Compose
+
+Three containers with a volume each (add `127.0.0.1 n1 n2 n3` to `/etc/hosts` so the
+leader redirect resolves from the host):
+
+```
+docker compose up --build
+curl -L -X PUT -d hello http://n1:8081/kv/greeting
+docker compose kill n1     # the others elect a new leader; data survives restart
+```
+
+### HTTP API
 
 | Request | Result |
 |---|---|
@@ -163,25 +188,6 @@ src/main/java/com/raftkv
 ├── rpc        RequestVote, AppendEntries (+ replies, fast back-off hint), InstallSnapshot
 ├── transport  Transport interface, in-memory network (partitions, drops), WireCodec for the wire format
 └── server     RaftServer (event loop + files + HTTP), HttpTransport, KvHttpHandler (client API), Main
-```
-
-## Running a cluster
-
-Local, three processes (builds the jar if needed, Ctrl-C stops all):
-
-```
-scripts/run-cluster.sh
-curl -L -X PUT -d hello http://127.0.0.1:8081/kv/greeting
-curl -L http://127.0.0.1:8082/kv/greeting
-```
-
-Docker Compose, three containers with a volume each (add `127.0.0.1 n1 n2 n3` to `/etc/hosts` so the
-leader redirect resolves from the host):
-
-```
-docker compose up --build
-curl -L -X PUT -d hello http://n1:8081/kv/greeting
-docker compose kill n1     # the others elect a new leader; data survives restart
 ```
 
 ## Fault-injection harness
@@ -220,4 +226,4 @@ See [docs/PLAN.md](docs/PLAN.md) for the day-by-day plan.
 - [x] Day 11: fault-injection harness
 - [x] Day 12: runnable cluster (scripts, Docker Compose)
 - [x] Day 13: architecture diagram and benchmark
-- [ ] Day 14: polish
+- [x] Day 14: polish
