@@ -262,6 +262,8 @@ final class TestCluster {
             LogEntry mine = node.log().entry(i).orElseThrow(
                     () -> new AssertionError(node.id() + " committed past the end of its log"));
             LogEntry earlier = committed.putIfAbsent(i, mine);
+            if (earlier == null) committedInTerm.put(i, node.term());
+            if (earlier == null) committedBy.put(i, node.id() + "@step" + steps + " role=" + node.role() + " term=" + node.term() + " commit=" + commitIndex);
             if (earlier != null && !earlier.equals(mine)) {
                 throw new AssertionError("index " + mine.index() + " committed as " + earlier
                         + " and later as " + mine + " on " + node.id());
@@ -299,16 +301,23 @@ final class TestCluster {
 
     /**
      * Leader completeness, the form that holds while the cluster is still in turmoil: a leader of
-     * term T has every entry committed with a term below T. (Followers may lag, so
+     * term T has every entry that was committed in a term below T. (An old entry committed
+     * indirectly by a later leader counts as committed in that later term: a stale leader of an
+     * earlier term, not yet deposed, legitimately lacks it.) (Followers may lag, so
      * {@link #assertCommittedEverywhere()} only applies once the cluster has settled.)
      */
+    /** Term in which each index was first committed (the term of the leader whose round committed it). */
+    private final Map<Long, Long> committedInTerm = new java.util.HashMap<>();
+    private final Map<Long, String> committedBy = new java.util.HashMap<>();
+
     void assertLeadersComplete() {
         for (RaftNode n : leaders()) {
             committed.forEach((i, e) -> {
-                if (e.term() >= n.term() || i <= n.log().baseIndex()) return;
+                if (committedInTerm.get(i) >= n.term() || i <= n.log().baseIndex()) return;
                 if (!n.log().entry(i).equals(Optional.of(e))) {
                     throw new AssertionError("leader " + n.id() + " of term " + n.term()
-                            + " lacks committed entry " + e + "; has " + n.log().entry(i));
+                            + " lacks committed entry " + e + "; has " + n.log().entry(i)
+                            + "\n  first committed by " + committedBy.get(i) + "\n  now at step " + steps + ": " + dumpNodes(i));
                 }
             });
         }
@@ -349,6 +358,14 @@ final class TestCluster {
 
     Map<Long, Set<NodeId>> leadersByTerm() {
         return leadersByTerm;
+    }
+
+    private String dumpNodes(long index) {
+        StringBuilder sb = new StringBuilder();
+        nodes.values().forEach(x -> sb.append("\n    ").append(x.id()).append(' ').append(x.role()).append(" t").append(x.term())
+                .append(" commit=").append(x.commitIndex()).append(" last=").append(x.log().lastIndex())
+                .append(" idx").append(index).append("=").append(x.log().termAt(index)));
+        return sb.toString();
     }
 
     String describe() {
